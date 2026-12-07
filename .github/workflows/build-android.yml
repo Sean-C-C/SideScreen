@@ -24,6 +24,21 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug
 
+      # Downloadable test build: open the run on the Actions tab and grab
+      # "sidescreen-debug-apk" at the bottom. Installs next to the Play
+      # Store app (package com.sidescreen.app.debug).
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidescreen-debug-apk
+          path: AndroidClient/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+
+      - name: Unit tests
+        run: |
+          cd AndroidClient
+          ./gradlew testDebugUnitTest
+
       - name: Lint
         run: |
           cd AndroidClient
