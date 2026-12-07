@@ -400,7 +400,7 @@ struct SettingsView: View {
                     StatusRow(title: "Listening on",
                               status: settings.listeningAddress.map { "\($0):\(settings.port)" } ?? "—",
                               color: settings.listeningAddress != nil ? .green : .secondary,
-                              hint: "The LAN address the tablet must reach. The QR code embeds this exact host:port — if it changes (e.g. you switch WiFi), re-scan the new QR on the tablet.")
+                              hint: "The address the tablet must reach: your Tailscale address, your Wi-Fi address or the host you typed, depending on \"Address in QR\" in the Wireless section. The QR code embeds this exact host:port.")
                 }
 
                 if !settings.hasScreenRecordingPermission {
@@ -1769,6 +1769,19 @@ class DisplaySettings: ObservableObject {
     @Published var startupMode: ConnectionMode {
         didSet { save("startupMode", startupMode.rawValue) }
     }
+    /// Which address goes in the pairing QR code (Tailscale, Wi-Fi or typed).
+    @Published var pairingHostMode: PairingHostMode {
+        didSet { save("pairingHostMode", pairingHostMode.rawValue) }
+    }
+    /// Host typed by the user for PairingHostMode.custom (IP or MagicDNS name).
+    @Published var customPairingHost: String {
+        didSet { save("customPairingHost", customPairingHost) }
+    }
+
+    /// The host the pairing QR code carries right now, or nil if none is available.
+    var pairingHost: String? {
+        PairingHost.current(mode: pairingHostMode, customHost: customPairingHost)
+    }
 
     // Runtime state (not persisted)
     @Published var displayCreated = false
@@ -1821,6 +1834,9 @@ class DisplaySettings: ObservableObject {
         self.autoStartStreamingOnLaunch = defaults.object(forKey: keyPrefix + "autoStartStreamingOnLaunch") as? Bool ?? false
         let startupRaw = defaults.string(forKey: keyPrefix + "startupMode") ?? modeRaw
         self.startupMode = ConnectionMode(rawValue: startupRaw) ?? .usb
+        let hostModeRaw = defaults.string(forKey: keyPrefix + "pairingHostMode") ?? PairingHostMode.automatic.rawValue
+        self.pairingHostMode = PairingHostMode(rawValue: hostModeRaw) ?? .automatic
+        self.customPairingHost = defaults.string(forKey: keyPrefix + "customPairingHost") ?? ""
 
         print("Loaded settings: \(resolution) @ \(refreshRate)Hz, bitrate=\(bitrate), quality=\(quality)")
     }
@@ -1926,7 +1942,8 @@ class DisplaySettings: ObservableObject {
     func resetToDefaults() {
         let keys = ["resolution", "refreshRate", "hiDPI", "bitrate", "quality",
                     "gamingBoost", "port", "rotation", "flipHorizontal", "flipVertical", "showAllResolutions",
-                    "customWidth", "customHeight", "touchEnabled", "autoStartStreamingOnLaunch", "startupMode"]
+                    "customWidth", "customHeight", "touchEnabled", "autoStartStreamingOnLaunch", "startupMode",
+                    "pairingHostMode", "customPairingHost"]
         for key in keys {
             defaults.removeObject(forKey: keyPrefix + key)
         }
@@ -1947,6 +1964,8 @@ class DisplaySettings: ObservableObject {
         touchEnabled = true
         autoStartStreamingOnLaunch = false
         startupMode = .usb
+        pairingHostMode = .automatic
+        customPairingHost = ""
 
         print("Settings reset to defaults")
     }
@@ -2059,6 +2078,8 @@ struct WirelessSection: View {
     @ObservedObject var settings: DisplaySettings
     let pairedDeviceStore: PairedDeviceStore
     @State private var qrImage: NSImage?
+    /// Host the current QR was built from, so the 5 s tick only re-renders on a change.
+    @State private var qrHost: String?
     @State private var pairedDevices: [PairedDevice] = []
     @State private var showResetConfirm = false
     /// Used to force the relative-time labels to recompute every tick even when
@@ -2099,9 +2120,24 @@ struct WirelessSection: View {
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
-                    Text(LANAddressResolver.primaryIPv4().map { "Listening: \($0):\(settings.port)" } ?? "WiFi disconnected — no LAN address")
+                    Text(qrHost.map { "Listening: \($0):\(settings.port)" } ?? noAddressMessage)
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(qrHost == nil ? .orange : .secondary)
+                    Picker("Address in QR", selection: $settings.pairingHostMode) {
+                        ForEach(PairingHostMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 320)
+                    .help("Auto uses your Tailscale address when Tailscale is running, otherwise your Wi-Fi address. Custom lets you type an IP or a MagicDNS name.")
+                    if settings.pairingHostMode == .custom {
+                        TextField("my-mac.tailnet.ts.net or 100.x.y.z", text: $settings.customPairingHost)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11, design: .monospaced))
+                            .frame(maxWidth: 320)
+                            .onSubmit { refreshQR() }
+                    }
                     if let code = settings.pairingCode {
                         HStack(spacing: 10) {
                             VStack { Divider() }
@@ -2193,9 +2229,13 @@ struct WirelessSection: View {
         // two-parameter form requires macOS 14 and would block Ventura.
         // Deprecation is a compile-time warning only on Xcode 15+ SDKs.
         .onChange(of: settings.port) { _ in refreshQR() }
+        .onChange(of: settings.pairingHostMode) { _ in refreshQR() }
+        .onChange(of: settings.customPairingHost) { _ in refreshQR() }
         .onReceive(Timer.publish(every: 5, on: .main, in: .common).autoconnect()) { now in
             nowTick = now
             refreshPaired()
+            // Network changes (Tailscale up/down, new Wi-Fi) change the host.
+            if settings.pairingHost != qrHost { refreshQR() }
         }
         .alert("Reset Token?", isPresented: $showResetConfirm) {
             Button("Cancel", role: .cancel) { }
@@ -2212,10 +2252,21 @@ struct WirelessSection: View {
 
     private func refreshQR() {
         let token = WirelessAuth.loadOrCreate()
-        let host = LANAddressResolver.primaryIPv4() ?? "0.0.0.0"
+        let resolved = settings.pairingHost
+        qrHost = resolved
+        let host = resolved ?? "0.0.0.0"
         let name = Host.current().localizedName ?? "Mac"
         let url = PairingURL.build(host: host, port: settings.port, token: token, name: name)
         qrImage = QRRenderer.render(url: url, size: 180)
+    }
+
+    private var noAddressMessage: String {
+        switch settings.pairingHostMode {
+        case .automatic: return "No network — no Tailscale or Wi-Fi address"
+        case .tailscale: return "Tailscale is not running — no 100.x address"
+        case .wifi: return "WiFi disconnected — no LAN address"
+        case .custom: return "Type an IP or MagicDNS name below"
+        }
     }
 
     private func refreshPaired() {

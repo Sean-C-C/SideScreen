@@ -178,15 +178,24 @@ class StreamClient(
     data class PairingSuccess(val token: ByteArray, val macName: String)
 
     /**
-     * Opens a TCP socket to host:port, bound to the active WiFi network. On some
-     * Android setups (especially LG/Android 12), an app's default outbound socket
-     * may take a route that silently drops LAN traffic; binding to the WIFI
-     * Network explicitly avoids that.
+     * Opens a TCP socket to host:port. For home-network addresses it binds to the
+     * active WiFi network: on some Android setups (especially LG/Android 12), an
+     * app's default outbound socket may take a route that silently drops LAN
+     * traffic; binding to the WIFI Network explicitly avoids that.
+     *
+     * Every other host (Tailscale 100.x addresses, MagicDNS names) uses normal
+     * routing, because binding to WiFi would skip the Tailscale VPN.
      */
     private fun openWirelessSocket(): Socket {
         try {
             val sock = Socket()
             sock.tcpNoDelay = true
+            if (!WifiBindingPolicy.shouldBindToWifi(host)) {
+                val kind = if (WifiBindingPolicy.isTailscaleHost(host)) "Tailscale" else "non-LAN"
+                Log.i(TAG, "openWirelessSocket: $kind host $host, using default routing (VPN allowed)")
+                sock.connect(java.net.InetSocketAddress(host, port), 5000)
+                return sock
+            }
             val cm = context.getSystemService(ConnectivityManager::class.java)
             val wifiNetwork =
                 cm.allNetworks.firstOrNull { net ->

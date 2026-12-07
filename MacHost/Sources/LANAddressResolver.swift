@@ -2,11 +2,10 @@ import Foundation
 import Darwin
 
 enum LANAddressResolver {
-    /// Returns the first non-loopback, non-link-local IPv4 address from `getifaddrs`,
-    /// preferring `en0` (typical Wi-Fi / Ethernet) when present.
-    static func primaryIPv4() -> String? {
+    /// Every up, non-loopback, non-link-local IPv4 address with its interface name.
+    static func ipv4Candidates() -> [(name: String, ip: String)] {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return nil }
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return [] }
         defer { freeifaddrs(ifaddrPtr) }
 
         var candidates: [(name: String, ip: String)] = []
@@ -35,10 +34,36 @@ enum LANAddressResolver {
             }
             ptr = cur.pointee.ifa_next
         }
+        return candidates
+    }
 
-        if let en0 = candidates.first(where: { $0.name == "en0" }) { return en0.ip }
-        if let enN = candidates.first(where: { $0.name.hasPrefix("en") }) { return enN.ip }
-        return candidates.first?.ip
+    /// Returns the Mac's home-network (LAN) IPv4 address, preferring `en0`
+    /// (typical Wi-Fi / Ethernet). Tailscale addresses are left out: see
+    /// `tailscaleIPv4()` for those.
+    static func primaryIPv4() -> String? {
+        pickLAN(from: ipv4Candidates())
+    }
+
+    /// Returns the Mac's Tailscale IPv4 address (100.64.0.0/10), if Tailscale is up.
+    static func tailscaleIPv4() -> String? {
+        ipv4Candidates().first(where: { isTailscale($0.ip) })?.ip
+    }
+
+    static func pickLAN(from candidates: [(name: String, ip: String)]) -> String? {
+        let lan = candidates.filter { !isTailscale($0.ip) }
+        if let en0 = lan.first(where: { $0.name == "en0" }) { return en0.ip }
+        if let enN = lan.first(where: { $0.name.hasPrefix("en") }) { return enN.ip }
+        return lan.first?.ip
+    }
+
+    /// True for Tailscale's address range, 100.64.0.0/10 (100.64.x.x to 100.127.x.x).
+    static func isTailscale(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4,
+              let a = Int(parts[0]), let b = Int(parts[1]),
+              parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) && (Int($0) ?? 256) <= 255 })
+        else { return false }
+        return a == 100 && (64...127).contains(b)
     }
 
     static func isLoopback(_ ip: String) -> Bool {
